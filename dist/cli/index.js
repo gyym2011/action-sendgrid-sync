@@ -187,10 +187,18 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.deleteTemplateVersion = exports.activateTemplateVersion = exports.createTemplateVersion = exports.deleteTemplate = exports.updateTemplate = exports.createTemplate = exports.fetchTemplate = exports.fetchTemplates = exports.setClient = exports.setupClient = void 0;
+exports.deleteTemplateVersion = exports.activateTemplateVersion = exports.createTemplateVersion = exports.deleteTemplate = exports.updateTemplate = exports.createTemplate = exports.fetchTemplate = exports.fetchTemplates = exports.setClient = exports.setupClient = exports.setRetryBaseDelay = void 0;
 const axios_1 = __importDefault(__nccwpck_require__(6545));
 const TEMPLATE_GENERATION = 'dynamic';
 let client;
+const MAX_RETRIES = 4;
+let retryBaseDelayMs = 2000;
+// For tests
+const setRetryBaseDelay = (ms) => {
+    retryBaseDelayMs = ms;
+};
+exports.setRetryBaseDelay = setRetryBaseDelay;
+const sleep = (ms) => __awaiter(void 0, void 0, void 0, function* () { return new Promise(resolve => setTimeout(resolve, ms)); });
 const setupClient = (apiKey) => {
     client = axios_1.default.create({
         baseURL: 'https://api.sendgrid.com/v3',
@@ -198,9 +206,35 @@ const setupClient = (apiKey) => {
             Authorization: `Bearer ${apiKey}`
         }
     });
+    // Retry when SendGrid fails on its side (5xx), limits the rate (429) or the
+    // connection breaks. Must be registered before the interceptor below.
+    const instance = client;
+    instance.interceptors.response.use(undefined, (error) => __awaiter(void 0, void 0, void 0, function* () {
+        var _a;
+        const config = error.config;
+        const status = (_a = error.response) === null || _a === void 0 ? void 0 : _a.status;
+        const retryable = !status || status >= 500 || status === 429;
+        // A failed POST may still have created something. Retry only version
+        // creation: an extra version is deleted by a later run, an extra template
+        // with the same name is not.
+        const idempotent = (config === null || config === void 0 ? void 0 : config.method) !== 'post' || (config.url || '').endsWith('/versions');
+        if (!config || !retryable || !idempotent) {
+            throw error;
+        }
+        const retryCount = config.retryCount || 0;
+        if (retryCount >= MAX_RETRIES) {
+            throw error;
+        }
+        config.retryCount = retryCount + 1;
+        yield sleep(retryBaseDelayMs * Math.pow(2, retryCount));
+        return instance.request(config);
+    }));
     // Include the request and SendGrid's error response in the error message
     client.interceptors.response.use(undefined, (error) => __awaiter(void 0, void 0, void 0, function* () {
-        if (error.response) {
+        // A retried request has gone through this interceptor already
+        if (error.response && !error.described) {
+            ;
+            error.described = true;
             const { method = '', url = '' } = error.config;
             error.message = `${error.message} (${method.toUpperCase()} ${url}): ${JSON.stringify(error.response.data)}`;
         }
@@ -261,8 +295,18 @@ const activateTemplateVersion = (templateId, versionId) => __awaiter(void 0, voi
 });
 exports.activateTemplateVersion = activateTemplateVersion;
 const deleteTemplateVersion = (templateId, versionId) => __awaiter(void 0, void 0, void 0, function* () {
-    const { data } = yield getClient().delete(`/templates/${templateId}/versions/${versionId}`);
-    return data;
+    var _a;
+    try {
+        const { data } = yield getClient().delete(`/templates/${templateId}/versions/${versionId}`);
+        return data;
+    }
+    catch (error) {
+        // Already deleted, e.g. by a run that failed halfway or by a retry
+        if (((_a = error.response) === null || _a === void 0 ? void 0 : _a.status) === 404) {
+            return null;
+        }
+        throw error;
+    }
 });
 exports.deleteTemplateVersion = deleteTemplateVersion;
 
@@ -445,24 +489,33 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.sync = void 0;
+exports.sync = exports.getOutdatedVersions = exports.getNextVersion = void 0;
 const sendgrid_1 = __nccwpck_require__(8189);
-const getTemplateVersionNames = (template) => {
-    return template.versions.map(v => v.name).sort((a, b) => a.localeCompare(b));
+// Version names are "v1", "v2", ... Compare them as numbers, not strings:
+// as strings "v10" sorts before "v9", so the next version was always "v10".
+const getVersionNumber = (name) => {
+    const match = /^v(\d+)$/.exec(name);
+    return match ? Number(match[1]) : 0;
 };
+// Oldest first. Versions with the same name are ordered by updated_at.
+const sortVersions = (template) => [...(template.versions || [])].sort((a, b) => getVersionNumber(a.name) - getVersionNumber(b.name) ||
+    a.updated_at.localeCompare(b.updated_at));
 const getNextVersion = (template) => {
     if (!template || !template.versions || template.versions.length === 0)
         return 'v1';
-    const versionNames = getTemplateVersionNames(template);
-    const lastVer = versionNames[versionNames.length - 1];
-    return lastVer && lastVer.startsWith('v')
-        ? `v${Number(lastVer.split('')[1]) + 1}`
-        : 'v1';
+    const max = Math.max(...template.versions.map(v => getVersionNumber(v.name)));
+    return `v${max + 1}`;
 };
+exports.getNextVersion = getNextVersion;
+// Versions to delete once a new version is created, so that
+// `preserveVersions` versions are left, the new one included.
+// Returns the versions themselves so that they are deleted by id:
+// several versions can share a name.
 const getOutdatedVersions = (template, preserveVersions) => {
-    const versions = getTemplateVersionNames(template);
-    return versions.slice(0, versions.length + 1 - preserveVersions);
+    const versions = sortVersions(template);
+    return versions.slice(0, Math.max(0, versions.length + 1 - Math.max(1, preserveVersions)));
 };
+exports.getOutdatedVersions = getOutdatedVersions;
 const createTemplatePrefixer = (prefix) => (name) => `${prefix}${name}`;
 const createTemplatePrefixRemover = (prefix) => (name) => name.replace(new RegExp(`^${prefix}`), '');
 const defaultLogger = (message, dryRun) => {
@@ -553,43 +606,45 @@ const sync = ({ created, updated, deleted, renamed }, templateMap, { templatePre
     updateVersionTemplates.length &&
         logger('[SendGrid] Creating new template versions:', dryRun);
     // create new versions
-    yield Promise.all(updateVersionTemplates.map((t) => __awaiter(void 0, void 0, void 0, function* () {
+    // One request at a time, not dozens at once: a failure stops the run there.
+    for (const t of updateVersionTemplates) {
         const name = getTemplateName(t);
         const targetTemplate = templateByName[t];
-        const nextVer = getNextVersion(targetTemplate);
+        const nextVer = exports.getNextVersion(targetTemplate);
         logger(`  - Creating new version for template: ${name} (${nextVer})`, dryRun);
-        if (dryRun) {
-            return Promise.resolve();
+        if (dryRun || !targetTemplate) {
+            continue;
         }
-        return targetTemplate
-            ? sendgrid_1.createTemplateVersion(targetTemplate.id, {
-                name: nextVer,
-                subject: subjectTemplate,
-                active: 1,
-                html_content: templateMap[t],
-                plain_content: ''
-            })
-            : Promise.resolve();
-    })));
+        yield sendgrid_1.createTemplateVersion(targetTemplate.id, {
+            name: nextVer,
+            subject: subjectTemplate,
+            active: 1,
+            html_content: templateMap[t],
+            plain_content: ''
+        });
+    }
     const hasOutdated = Boolean(updateVersionTemplates.find(t => {
         const targetTemplate = templateByName[t];
-        return getOutdatedVersions(targetTemplate, preserveVersions).length !== 0;
+        return (targetTemplate &&
+            exports.getOutdatedVersions(targetTemplate, preserveVersions).length !== 0);
     }));
     hasOutdated && logger('[SendGrid] Deleting old template versions:', dryRun);
     // delete old versions
-    yield Promise.all(updateVersionTemplates.map((t) => __awaiter(void 0, void 0, void 0, function* () {
+    for (const t of updateVersionTemplates) {
         const name = getTemplateName(t);
         const targetTemplate = templateByName[t];
-        const outdated = getOutdatedVersions(targetTemplate, preserveVersions);
-        return yield Promise.all(outdated.map((v) => __awaiter(void 0, void 0, void 0, function* () {
-            var _a;
-            logger(`  - Deleting old version: ${name} (${v})`, dryRun);
+        if (!targetTemplate) {
+            continue;
+        }
+        const outdated = exports.getOutdatedVersions(targetTemplate, preserveVersions);
+        for (const v of outdated) {
+            logger(`  - Deleting old version: ${name} (${v.name}, ${v.id})`, dryRun);
             if (dryRun) {
-                return Promise.resolve();
+                continue;
             }
-            return sendgrid_1.deleteTemplateVersion(targetTemplate.id, (_a = targetTemplate.versions.find(version => version.name === v)) === null || _a === void 0 ? void 0 : _a.id);
-        })));
-    })));
+            yield sendgrid_1.deleteTemplateVersion(targetTemplate.id, v.id);
+        }
+    }
     deleteTemplates.length && logger('[SendGrid] Deleting templates:', dryRun);
     // delete
     yield Promise.all(deleteTemplates.map((t) => __awaiter(void 0, void 0, void 0, function* () {
