@@ -9,26 +9,45 @@ import {
   deleteTemplateVersion
 } from './sendgrid'
 
-const getTemplateVersionNames = (template: Template) => {
-  return template.versions.map(v => v.name).sort((a, b) => a.localeCompare(b))
+type TemplateVersion = Template['versions'][number]
+
+// Version names are "v1", "v2", ... Compare them as numbers, not strings:
+// as strings "v10" sorts before "v9", so the next version was always "v10".
+const getVersionNumber = (name: string): number => {
+  const match = /^v(\d+)$/.exec(name)
+  return match ? Number(match[1]) : 0
 }
 
-const getNextVersion = (template: Template | undefined) => {
+// Oldest first. Versions with the same name are ordered by updated_at.
+const sortVersions = (template: Template): TemplateVersion[] =>
+  [...(template.versions || [])].sort(
+    (a, b) =>
+      getVersionNumber(a.name) - getVersionNumber(b.name) ||
+      a.updated_at.localeCompare(b.updated_at)
+  )
+
+export const getNextVersion = (template: Template | undefined): string => {
   if (!template || !template.versions || template.versions.length === 0)
     return 'v1'
 
-  const versionNames = getTemplateVersionNames(template)
+  const max = Math.max(...template.versions.map(v => getVersionNumber(v.name)))
 
-  const lastVer = versionNames[versionNames.length - 1]
-
-  return lastVer && lastVer.startsWith('v')
-    ? `v${Number(lastVer.split('')[1]) + 1}`
-    : 'v1'
+  return `v${max + 1}`
 }
 
-const getOutdatedVersions = (template: Template, preserveVersions: number) => {
-  const versions = getTemplateVersionNames(template)
-  return versions.slice(0, versions.length + 1 - preserveVersions)
+// Versions to delete once a new version is created, so that
+// `preserveVersions` versions are left, the new one included.
+// Returns the versions themselves so that they are deleted by id:
+// several versions can share a name.
+export const getOutdatedVersions = (
+  template: Template,
+  preserveVersions: number
+): TemplateVersion[] => {
+  const versions = sortVersions(template)
+  return versions.slice(
+    0,
+    Math.max(0, versions.length + 1 - Math.max(1, preserveVersions))
+  )
 }
 
 const createTemplatePrefixer = (prefix: string) => (name: string) =>
@@ -196,66 +215,62 @@ export const sync = async (
     logger('[SendGrid] Creating new template versions:', dryRun)
 
   // create new versions
-  await Promise.all(
-    updateVersionTemplates.map(async t => {
-      const name = getTemplateName(t)
-      const targetTemplate = templateByName[t]
-      const nextVer = getNextVersion(targetTemplate)
+  // One request at a time, not dozens at once: a failure stops the run there.
+  for (const t of updateVersionTemplates) {
+    const name = getTemplateName(t)
+    const targetTemplate = templateByName[t]
+    const nextVer = getNextVersion(targetTemplate)
 
-      logger(
-        `  - Creating new version for template: ${name} (${nextVer})`,
-        dryRun
-      )
+    logger(
+      `  - Creating new version for template: ${name} (${nextVer})`,
+      dryRun
+    )
 
-      if (dryRun) {
-        return Promise.resolve()
-      }
+    if (dryRun || !targetTemplate) {
+      continue
+    }
 
-      return targetTemplate
-        ? createTemplateVersion(targetTemplate.id, {
-            name: nextVer,
-            subject: subjectTemplate,
-            active: 1,
-            html_content: templateMap[t],
-            plain_content: ''
-          })
-        : Promise.resolve()
+    await createTemplateVersion(targetTemplate.id, {
+      name: nextVer,
+      subject: subjectTemplate,
+      active: 1,
+      html_content: templateMap[t],
+      plain_content: ''
     })
-  )
+  }
 
   const hasOutdated = Boolean(
     updateVersionTemplates.find(t => {
       const targetTemplate = templateByName[t]
-      return getOutdatedVersions(targetTemplate, preserveVersions).length !== 0
+      return (
+        targetTemplate &&
+        getOutdatedVersions(targetTemplate, preserveVersions).length !== 0
+      )
     })
   )
 
   hasOutdated && logger('[SendGrid] Deleting old template versions:', dryRun)
 
   // delete old versions
-  await Promise.all(
-    updateVersionTemplates.map(async t => {
-      const name = getTemplateName(t)
-      const targetTemplate = templateByName[t]
-      const outdated = getOutdatedVersions(targetTemplate, preserveVersions)
+  for (const t of updateVersionTemplates) {
+    const name = getTemplateName(t)
+    const targetTemplate = templateByName[t]
+    if (!targetTemplate) {
+      continue
+    }
 
-      return await Promise.all(
-        outdated.map(async v => {
-          logger(`  - Deleting old version: ${name} (${v})`, dryRun)
+    const outdated = getOutdatedVersions(targetTemplate, preserveVersions)
 
-          if (dryRun) {
-            return Promise.resolve()
-          }
+    for (const v of outdated) {
+      logger(`  - Deleting old version: ${name} (${v.name}, ${v.id})`, dryRun)
 
-          return deleteTemplateVersion(
-            targetTemplate.id,
-            targetTemplate.versions.find(version => version.name === v)
-              ?.id as string
-          )
-        })
-      )
-    })
-  )
+      if (dryRun) {
+        continue
+      }
+
+      await deleteTemplateVersion(targetTemplate.id, v.id)
+    }
+  }
 
   deleteTemplates.length && logger('[SendGrid] Deleting templates:', dryRun)
 
